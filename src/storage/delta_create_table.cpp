@@ -349,6 +349,7 @@ DeltaCreateTableTransaction::DeltaCreateTableTransaction(ClientContext &context,
 		}
 	}
 
+	AskFileSystemAboutLocalTable(context, path);
 	// Assigned, not constructed: the pointer's move constructor drops its deleter
 	engine = CreateDeltaEngine(context, path);
 

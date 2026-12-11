@@ -406,6 +406,37 @@ static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const 
 	return builder;
 }
 
+// True if the path starts with a URI scheme and "://" (RFC 3986: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )), e.g.
+// "s3://", "abfss://" or "file://". Characters a relative add.path may hold before a ':' (like '=' or '/' in
+// partition directories) are not allowed in a scheme, so those stay relative.
+static bool HasUriScheme(const string &path) {
+	auto pos = path.find("://");
+	if (pos == string::npos || pos == 0 || !StringUtil::CharacterIsAlpha(path[0])) {
+		return false;
+	}
+	for (idx_t i = 1; i < pos; i++) {
+		auto c = path[i];
+		if (!StringUtil::CharacterIsAlphaNumeric(c) && c != '+' && c != '-' && c != '.') {
+			return false;
+		}
+	}
+	return true;
+}
+
+// True if the kernel opens the table location on the local disk. Besides a plain path that is the "file" scheme in
+// any case, as the kernel lowercases a scheme, and a scheme of one letter, which the kernel takes for a Windows
+// drive.
+static bool IsLocalToKernel(const string &path) {
+	auto scheme_length = path.find("://");
+	return !HasUriScheme(path) || scheme_length == 1 || StringUtil::CIEquals(path.substr(0, scheme_length), "file");
+}
+
+void AskFileSystemAboutLocalTable(ClientContext &context, const string &path) {
+	if (IsLocalToKernel(path)) {
+		FileSystem::GetFileSystem(context).DirectoryExists(DeltaMultiFileList::ToDuckDBPath(path));
+	}
+}
+
 KernelExternEngine CreateDeltaEngine(ClientContext &context, const string &path) {
 	auto interface_builder = CreateBuilder(context, path);
 	ffi::SharedExternEngine *engine;
@@ -533,23 +564,6 @@ FindPartitionValues(ParsedExpression &transformation, const vector<DeltaMultiFil
 	return res;
 }
 
-// True if the path starts with a URI scheme and "://" (RFC 3986: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )), e.g.
-// "s3://", "abfss://" or "file://". Characters a relative add.path may hold before a ':' (like '=' or '/' in
-// partition directories) are not allowed in a scheme, so those stay relative.
-static bool HasUriScheme(const string &path) {
-	auto pos = path.find("://");
-	if (pos == string::npos || pos == 0 || !StringUtil::CharacterIsAlpha(path[0])) {
-		return false;
-	}
-	for (idx_t i = 1; i < pos; i++) {
-		auto c = path[i];
-		if (!StringUtil::CharacterIsAlphaNumeric(c) && c != '+' && c != '-' && c != '.') {
-			return false;
-		}
-	}
-	return true;
-}
-
 void ScanDataCallBack::VisitCallbackInternal(ffi::NullableCvoid engine_context, ffi::KernelStringSlice path,
                                              int64_t size, int64_t mod_time, const ffi::Stats *stats,
                                              const ffi::CDvInfo *dv_info, const ffi::Expression *transform) {
@@ -672,6 +686,7 @@ DeltaMultiFileList::DeltaMultiFileList(ClientContext &context_p, const string &p
 		throw PermissionException("Cannot access \"%s\" - file system operations are disabled by configuration",
 		                          path_p);
 	}
+	AskFileSystemAboutLocalTable(context_p, path_p);
 	unique_lock<mutex> lck(lock);
 
 	if (previous) {

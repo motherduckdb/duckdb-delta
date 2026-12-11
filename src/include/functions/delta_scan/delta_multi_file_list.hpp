@@ -26,6 +26,13 @@ namespace duckdb {
 //! before any snapshot exists, which is what the CREATE TABLE path needs.
 KernelExternEngine CreateDeltaEngine(ClientContext &context, const string &path);
 
+//! The kernel reads and writes a local table with its own I/O, which no file system of DuckDB sees. A host that
+//! refuses local paths per query does so in the file system of the context (a server refuses the queries of its
+//! clients, but not its own), and only a call into that file system gives it the chance. So this asks it about a
+//! table location the kernel would open on the local disk, to be called before the kernel does. The answer does not
+//! matter.
+void AskFileSystemAboutLocalTable(ClientContext &context, const string &path);
+
 struct DeltaFileMetaData {
 	DeltaFileMetaData() {};
 
