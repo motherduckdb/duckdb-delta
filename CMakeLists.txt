@@ -139,11 +139,16 @@ set(DELTA_KERNEL_FFI_HEADER_PATCHED
 # Cargo optimization/debug symbol flags
 set(CARGO_PROFILE "$<IF:$<CONFIG:Debug>,dev,release>")
 
+# A stamp directory per kernel tag: with UPDATE_COMMAND "" a kept build directory
+# never checks out a new GIT_TAG, so it would keep the old kernel and its header.
+set(DELTA_KERNEL_TAG v0.28.0)
+
 # Add rust_example as a CMake target
 ExternalProject_Add(
   ${KERNEL_NAME}
   GIT_REPOSITORY "https://github.com/delta-io/delta-kernel-rs"
-  GIT_TAG v0.28.0
+  GIT_TAG ${DELTA_KERNEL_TAG}
+  STAMP_DIR ${CMAKE_BINARY_DIR}/rust/src/${KERNEL_NAME}-stamp-${DELTA_KERNEL_TAG}
   # Prints the env variables passed to the cargo build to the terminal, useful
   # in debugging because passing them through CMake is an error-prone mess
   CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env ${RUST_UNSET_ENV_VARS}
