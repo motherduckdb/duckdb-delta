@@ -1,6 +1,7 @@
 #include "functions/delta_scan/delta_scan.hpp"
 #include "functions/delta_scan/delta_multi_file_list.hpp"
 #include "functions/delta_scan/delta_multi_file_reader.hpp"
+#include "delta_extension.hpp"
 #include "storage/delta_catalog.hpp"
 
 #include "duckdb/common/local_file_system.hpp"
@@ -70,6 +71,10 @@ static string parseFromConnectionString(const string &connectionString, const st
 	}
 	return "";
 }
+
+// Engines keep a pointer to the filter for as long as they live, and SetDeltaConnectFilter may replace it meanwhile, so
+// a filter is never freed. It is set once per process (or per test server), so this costs nothing.
+static atomic<const DeltaConnectFilter *> connect_filter {nullptr};
 
 static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const string &path) {
 	ffi::ExclusiveEngineBuilder *builder;
@@ -332,6 +337,14 @@ static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const 
 			}
 			set_option(builder, "bearer_token", access_token);
 		} else if (provider == "credential_chain") {
+			// A credential chain finds credentials in the process' environment: its Azure CLI login, workload identity or
+			// managed identity. Where connections are filtered, the process runs queries for others, and those
+			// credentials are its own.
+			if (connect_filter.load()) {
+				throw InvalidInputException("Azure secrets with PROVIDER credential_chain cannot be used here. Use a "
+				                            "secret with PROVIDER service_principal or access_token, or a "
+				                            "CONNECTION_STRING, instead.");
+			}
 			// Authentication option 1a: using the cli authentication
 			if (chain.find("cli") != std::string::npos) {
 				set_option(builder, "use_azure_cli", "true");
@@ -406,8 +419,35 @@ static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const 
 	return builder;
 }
 
+void SetDeltaConnectFilter(DeltaConnectFilter filter) {
+	connect_filter = new DeltaConnectFilter(std::move(filter));
+}
+
+static bool CallConnectFilter(void *filter, ffi::KernelStringSlice address, char *reason, uintptr_t reason_capacity) {
+	try {
+		auto refused = (*static_cast<const DeltaConnectFilter *>(filter))(string(address.ptr, address.len));
+		if (refused.empty()) {
+			return true;
+		}
+		auto length = MinValue<idx_t>(refused.size(), reason_capacity - 1);
+		memcpy(reason, refused.data(), length);
+		reason[length] = '\0';
+	} catch (std::exception &ex) {
+		// Fail closed: an exception must not cross into Rust, and an address the filter could not check is refused
+		auto message = string("Could not check the address: ") + ex.what();
+		auto length = MinValue<idx_t>(message.size(), reason_capacity - 1);
+		memcpy(reason, message.data(), length);
+		reason[length] = '\0';
+	}
+	return false;
+}
+
 KernelExternEngine CreateDeltaEngine(ClientContext &context, const string &path) {
 	auto interface_builder = CreateBuilder(context, path);
+	if (auto filter = connect_filter.load()) {
+		interface_builder = ffi::builder_with_connect_filter(interface_builder, CallConnectFilter,
+		                                                     const_cast<DeltaConnectFilter *>(filter));
+	}
 	ffi::SharedExternEngine *engine;
 	auto res = KernelUtils::TryUnpackResult(ffi::builder_build(interface_builder), engine);
 	if (res.HasError()) {
@@ -611,13 +651,13 @@ void ScanDataCallBack::VisitCallbackInternal(ffi::NullableCvoid engine_context, 
 		    parsed_transformation_expression->front()->GetExpressionType() != ExpressionType::FUNCTION) {
 			context->error =
 			    ErrorData(ExceptionType::IO,
-			              "Failed to fetch partitions from delta kernel transform: Transform is unknown expression");
+				          "Failed to fetch partitions from delta kernel transform: Transform is unknown expression");
 			return;
 		}
 
 		auto transform_partitions =
 		    FindPartitionValues(*(*parsed_transformation_expression)[0], snapshot.global_columns,
-		                        snapshot.column_mapping_mode != DeltaColumnMappingMode::NONE);
+			                    snapshot.column_mapping_mode != DeltaColumnMappingMode::NONE);
 
 		identifier_map_t<Value> constant_map;
 		for (idx_t i = 0; i < snapshot.partitions.size(); ++i) {
