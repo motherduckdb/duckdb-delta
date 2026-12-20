@@ -1,6 +1,7 @@
 #include "functions/delta_scan/delta_scan.hpp"
 #include "functions/delta_scan/delta_multi_file_list.hpp"
 #include "functions/delta_scan/delta_multi_file_reader.hpp"
+#include "delta_extension.hpp"
 #include "storage/delta_catalog.hpp"
 
 #include "duckdb/common/local_file_system.hpp"
@@ -21,14 +22,34 @@
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/storage/object_cache.hpp"
 #include "duckdb/parser/constraint.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 
 #include <regex>
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 
 #include "duckdb/planner/constraints/bound_not_null_constraint.hpp"
+
+//! Defined in rust/delta_kernel_filtered
+struct DeltaEngineOption {
+	const char *key;
+	const char *value;
+};
+extern "C" bool delta_filtered_engine(const char *path, const DeltaEngineOption *options, size_t option_count,
+                                      bool (*filter)(const void *context, const uint8_t *address), const void *context,
+                                      ffi::AllocateErrorFn allocate_error, ffi::SharedExternEngine **engine,
+                                      char *error, size_t error_capacity);
 
 namespace duckdb {
 
@@ -71,25 +92,54 @@ static string parseFromConnectionString(const string &connectionString, const st
 	return "";
 }
 
-static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const string &path) {
-	ffi::ExclusiveEngineBuilder *builder;
+namespace {
+struct SocketFilterEntry : public ObjectCacheEntry {
+	explicit SocketFilterEntry(const DeltaExtension::SocketFilter &filter_p) : filter(filter_p) {
+	}
+
+	static string ObjectType() {
+		return "delta_socket_filter";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	//! Never evicted, since that would let the database connect to any address
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx();
+	}
+
+	const DeltaExtension::SocketFilter &filter;
+};
+
+struct ImplicitCredentialsDisabledEntry : public ObjectCacheEntry {
+	static string ObjectType() {
+		return "delta_implicit_credentials_disabled";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	//! Never evicted, since that would allow the credentials again
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx();
+	}
+};
+} // namespace
+
+struct EngineConfig {
+	string url;
+	vector<pair<string, string>> options;
+};
+
+static EngineConfig CreateEngineConfig(ClientContext &context, const string &path) {
+	EngineConfig builder;
 
 	// For "regular" paths we early out with the default builder config
 	if (!StringUtil::StartsWith(path, "s3://") && !StringUtil::StartsWith(path, "gcs://") &&
 	    !StringUtil::StartsWith(path, "gs://") && !StringUtil::StartsWith(path, "r2://") &&
 	    !StringUtil::StartsWith(path, "azure://") && !StringUtil::StartsWith(path, "az://") &&
 	    !StringUtil::StartsWith(path, "abfs://") && !StringUtil::StartsWith(path, "abfss://")) {
-		auto interface_builder_res =
-		    ffi::get_engine_builder(KernelUtils::ToDeltaString(path), DuckDBEngineError::AllocateError);
-
-		ffi::ExclusiveEngineBuilder *return_value;
-		auto res = KernelUtils::TryUnpackResult(interface_builder_res, return_value);
-		if (res.HasError()) {
-			res.Throw();
-		}
-		// Use multi-threaded tokio executor (required for checkpoint support)
-		return_value = ffi::builder_with_multithreaded_executor(return_value, 0, 0);
-		return return_value;
+		builder.url = path;
+		return builder;
 	}
 
 	string bucket;
@@ -195,13 +245,7 @@ static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const 
 		cleaned_path = path;
 	}
 
-	auto interface_builder_res =
-	    ffi::get_engine_builder(KernelUtils::ToDeltaString(cleaned_path), DuckDBEngineError::AllocateError);
-
-	auto res = KernelUtils::TryUnpackResult(interface_builder_res, builder);
-	if (res.HasError()) {
-		res.Throw();
-	}
+	builder.url = cleaned_path;
 
 	// No secret: nothing left to do here!
 	if (!secret_match.HasMatch()) {
@@ -212,8 +256,6 @@ static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const 
 			    "create an R2 or GCS secret containing the credentials for this endpoint and try again.");
 		}
 
-		// Use multi-threaded tokio executor (required for checkpoint support)
-		builder = ffi::builder_with_multithreaded_executor(builder, 0, 0);
 		return builder;
 	}
 	const auto &kv_secret = *matched_secret;
@@ -221,18 +263,8 @@ static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const 
 
 	// Here you would need to add the logic for setting the builder options for Azure
 	// This is just a placeholder and will need to be replaced with the actual logic
-	// builder_with_option consumes the builder it is given and hands back the updated one; on error the
-	// kernel has already dropped it, so the caller's handle is cleared rather than left dangling.
-	auto set_option = [](ffi::ExclusiveEngineBuilder *&builder, const string &key, const string &value) {
-		ffi::ExclusiveEngineBuilder *updated;
-		auto err = KernelUtils::TryUnpackResult(
-		    ffi::builder_with_option(builder, KernelUtils::ToDeltaString(key), KernelUtils::ToDeltaString(value)),
-		    updated);
-		if (err.HasError()) {
-			builder = nullptr;
-			err.Throw();
-		}
-		builder = updated;
+	auto set_option = [](EngineConfig &builder, const string &key, const string &value) {
+		builder.options.emplace_back(key, value);
 	};
 
 	if (gcs_bearer) {
@@ -332,6 +364,12 @@ static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const 
 			}
 			set_option(builder, "bearer_token", access_token);
 		} else if (provider == "credential_chain") {
+			if (ObjectCache::GetObjectCache(context).Get<ImplicitCredentialsDisabledEntry>(
+			        ImplicitCredentialsDisabledEntry::ObjectType())) {
+				throw InvalidInputException("Azure secrets with PROVIDER credential_chain cannot be used here. Use a "
+				                            "secret with PROVIDER service_principal or access_token, or a "
+				                            "CONNECTION_STRING, instead.");
+			}
 			// Authentication option 1a: using the cli authentication
 			if (chain.find("cli") != std::string::npos) {
 				set_option(builder, "use_azure_cli", "true");
@@ -401,19 +439,82 @@ static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const 
 		}
 		set_option(builder, "container_name", bucket);
 	}
-	// Use multi-threaded tokio executor (required for checkpoint support)
-	builder = ffi::builder_with_multithreaded_executor(builder, 0, 0);
 	return builder;
 }
 
-KernelExternEngine CreateDeltaEngine(ClientContext &context, const string &path) {
-	auto interface_builder = CreateBuilder(context, path);
+void DeltaExtension::SetSocketFilter(DatabaseInstance &db, SocketFilter filter) {
+	// The kernel's engines keep a pointer to the filter and don't tell when they drop it, so it is never freed. A host
+	// sets it once per database, so that leaks next to nothing.
+	auto &leaked_filter = *new SocketFilter(std::move(filter));
+	db.GetObjectCache().Put(SocketFilterEntry::ObjectType(), make_shared_ptr<SocketFilterEntry>(leaked_filter));
+}
+
+void DeltaExtension::DisableImplicitAzureCredentials(DatabaseInstance &db) {
+	db.GetObjectCache().Put(ImplicitCredentialsDisabledEntry::ObjectType(),
+	                        make_shared_ptr<ImplicitCredentialsDisabledEntry>());
+}
+
+static bool CallSocketFilter(const void *filter, const uint8_t *address) {
+	sockaddr_in6 ipv6 {};
+	ipv6.sin6_family = AF_INET6;
+	memcpy(&ipv6.sin6_addr, address, sizeof(ipv6.sin6_addr));
+	try {
+		return (**static_cast<const DeltaExtension::SocketFilter *>(filter))(reinterpret_cast<const sockaddr &>(ipv6))
+		    .empty();
+	} catch (...) {
+		// An exception must not cross into Rust, and an address that can't be checked is refused
+		return false;
+	}
+}
+
+static ffi::SharedExternEngine *BuildFilteredEngine(const EngineConfig &config,
+                                                    const DeltaExtension::SocketFilter &filter) {
+	vector<DeltaEngineOption> options;
+	for (auto &option : config.options) {
+		options.push_back({option.first.c_str(), option.second.c_str()});
+	}
 	ffi::SharedExternEngine *engine;
-	auto res = KernelUtils::TryUnpackResult(ffi::builder_build(interface_builder), engine);
+	char error[1024];
+	if (!delta_filtered_engine(config.url.c_str(), options.data(), options.size(), CallSocketFilter, &filter,
+	                           DuckDBEngineError::AllocateError, &engine, error, sizeof(error))) {
+		throw IOException("Failed to set up the object store for '%s': %s", config.url, error);
+	}
+	return engine;
+}
+
+static ffi::SharedExternEngine *BuildEngine(const EngineConfig &config) {
+	ffi::ExclusiveEngineBuilder *builder;
+	auto res = KernelUtils::TryUnpackResult(
+	    ffi::get_engine_builder(KernelUtils::ToDeltaString(config.url), DuckDBEngineError::AllocateError), builder);
 	if (res.HasError()) {
 		res.Throw();
 	}
-	return KernelExternEngine(engine);
+	for (auto &option : config.options) {
+		// Consumes the builder, also when it fails
+		res = KernelUtils::TryUnpackResult(ffi::builder_with_option(builder, KernelUtils::ToDeltaString(option.first),
+		                                                            KernelUtils::ToDeltaString(option.second)),
+		                                   builder);
+		if (res.HasError()) {
+			res.Throw();
+		}
+	}
+	// Use multi-threaded tokio executor (required for checkpoint support)
+	builder = ffi::builder_with_multithreaded_executor(builder, 0, 0);
+	ffi::SharedExternEngine *engine;
+	res = KernelUtils::TryUnpackResult(ffi::builder_build(builder), engine);
+	if (res.HasError()) {
+		res.Throw();
+	}
+	return engine;
+}
+
+KernelExternEngine CreateDeltaEngine(ClientContext &context, const string &path) {
+	auto config = CreateEngineConfig(context, path);
+	auto entry = ObjectCache::GetObjectCache(context).Get<SocketFilterEntry>(SocketFilterEntry::ObjectType());
+	if (entry && entry->filter) {
+		return KernelExternEngine(BuildFilteredEngine(config, entry->filter));
+	}
+	return KernelExternEngine(BuildEngine(config));
 }
 
 struct KernelPartitionVisitorData {
@@ -611,13 +712,13 @@ void ScanDataCallBack::VisitCallbackInternal(ffi::NullableCvoid engine_context, 
 		    parsed_transformation_expression->front()->GetExpressionType() != ExpressionType::FUNCTION) {
 			context->error =
 			    ErrorData(ExceptionType::IO,
-			              "Failed to fetch partitions from delta kernel transform: Transform is unknown expression");
+				          "Failed to fetch partitions from delta kernel transform: Transform is unknown expression");
 			return;
 		}
 
 		auto transform_partitions =
 		    FindPartitionValues(*(*parsed_transformation_expression)[0], snapshot.global_columns,
-		                        snapshot.column_mapping_mode != DeltaColumnMappingMode::NONE);
+			                    snapshot.column_mapping_mode != DeltaColumnMappingMode::NONE);
 
 		identifier_map_t<Value> constant_map;
 		for (idx_t i = 0; i < snapshot.partitions.size(); ++i) {
