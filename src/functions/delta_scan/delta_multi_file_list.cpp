@@ -32,17 +32,14 @@
 
 #include "duckdb/planner/constraints/bound_not_null_constraint.hpp"
 
-//! Defined in rust/delta_kernel_restricted
-extern "C" ffi::ExternResult<ffi::SharedExternEngine *>
-delta_build_restricted_engine(ffi::ExclusiveEngineBuilder *builder);
-
 namespace duckdb {
 
 namespace {
 //! What the host set through DeltaExtension for the database
 struct DeltaHostSettings : public ObjectCacheEntry {
-	//! Options for delta_build_restricted_engine, or empty if any address is allowed
-	vector<pair<string, string>> address_options;
+	//! Comma-separated. Without blocked networks any address is allowed.
+	string blocked_networks;
+	string allowed_networks;
 	bool implicit_azure_credentials_disabled = false;
 
 	static shared_ptr<DeltaHostSettings> Get(ObjectCache &cache) {
@@ -63,8 +60,9 @@ struct DeltaHostSettings : public ObjectCacheEntry {
 
 void DeltaExtension::RestrictAddresses(DatabaseInstance &db, const vector<string> &blocked,
                                        const vector<string> &allowed) {
-	DeltaHostSettings::Get(db.GetObjectCache())->address_options = {
-	    {"blocked_networks", StringUtil::Join(blocked, ",")}, {"allowed_networks", StringUtil::Join(allowed, ",")}};
+	auto settings = DeltaHostSettings::Get(db.GetObjectCache());
+	settings->blocked_networks = StringUtil::Join(blocked, ",");
+	settings->allowed_networks = StringUtil::Join(allowed, ",");
 }
 
 void DeltaExtension::DisableImplicitAzureCredentials(DatabaseInstance &db) {
@@ -453,18 +451,17 @@ static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const 
 KernelExternEngine CreateDeltaEngine(ClientContext &context, const string &path) {
 	auto interface_builder = CreateBuilder(context, path);
 	auto settings = DeltaHostSettings::Get(ObjectCache::GetObjectCache(context));
-	auto build = settings->address_options.empty() ? ffi::builder_build : delta_build_restricted_engine;
-	for (auto &option : settings->address_options) {
-		auto option_res = KernelUtils::TryUnpackResult(
-		    ffi::builder_with_option(interface_builder, KernelUtils::ToDeltaString(option.first),
-		                             KernelUtils::ToDeltaString(option.second)),
+	if (!settings->blocked_networks.empty()) {
+		auto filter_res = KernelUtils::TryUnpackResult(
+		    ffi::builder_with_address_filter(interface_builder, KernelUtils::ToDeltaString(settings->blocked_networks),
+		                                     KernelUtils::ToDeltaString(settings->allowed_networks)),
 		    interface_builder);
-		if (option_res.HasError()) {
-			option_res.Throw();
+		if (filter_res.HasError()) {
+			filter_res.Throw();
 		}
 	}
 	ffi::SharedExternEngine *engine;
-	auto res = KernelUtils::TryUnpackResult(build(interface_builder), engine);
+	auto res = KernelUtils::TryUnpackResult(ffi::builder_build(interface_builder), engine);
 	if (res.HasError()) {
 		res.Throw();
 	}
