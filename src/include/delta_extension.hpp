@@ -2,11 +2,6 @@
 
 #include "duckdb.hpp"
 
-#include <functional>
-#include <memory>
-
-struct sockaddr;
-
 namespace duckdb {
 
 class DeltaExtension : public Extension {
@@ -14,13 +9,9 @@ public:
 	void Load(ExtensionLoader &load) override;
 	std::string Name() override;
 
-	//! Returns why a connection to the address is refused, or an empty string if it's allowed. IPv4 addresses are passed
-	//! as IPv4-mapped IPv6 ones, and the reason isn't shown to the user.
-	using SocketFilter = std::shared_ptr<const std::function<std::string(const sockaddr &)>>;
-
-	//! Every connection of the object stores that delta builds for the database from now on goes through the filter: the
-	//! addresses host names resolve to, and hosts that are IP addresses.
-	static void SetSocketFilter(DatabaseInstance &db, SocketFilter filter);
+	//! Keeps delta from connecting to the blocked networks for the database, except where they overlap with the allowed
+	//! ones. Each is a CIDR or a single address. Applies to engines that are built from now on.
+	static void RestrictAddresses(DatabaseInstance &db, const vector<string> &blocked, const vector<string> &allowed);
 
 	//! Refuses Azure secrets with the credential_chain provider for the database. They find credentials that are not in
 	//! the secret (the process' Azure CLI login, workload identity or managed identity), which a host that runs queries

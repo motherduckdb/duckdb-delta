@@ -122,7 +122,7 @@ string(STRIP "${RUST_ENV_VARS}" RUST_ENV_VARS)
 
 # Define all the relevant delta-kernel-rs paths/names
 set(DELTA_KERNEL_LIBNAME
-    "${CMAKE_STATIC_LIBRARY_PREFIX}delta_kernel_filtered${CMAKE_STATIC_LIBRARY_SUFFIX}"
+    "${CMAKE_STATIC_LIBRARY_PREFIX}delta_kernel_restricted${CMAKE_STATIC_LIBRARY_SUFFIX}"
 )
 set(DELTA_KERNEL_LIBPATH
     "${CMAKE_BINARY_DIR}/rust/src/delta_kernel/target/${RUST_PLATFORM_TARGET}/$<IF:$<CONFIG:Debug>,debug,release>/${DELTA_KERNEL_LIBNAME}"
@@ -156,7 +156,7 @@ ExternalProject_Add(
   # Build debug build
   BUILD_COMMAND
     ${CMAKE_COMMAND} -E env ${RUST_UNSET_ENV_VARS} ${RUST_ENV_VARS} cargo build
-    --manifest-path=${CMAKE_BINARY_DIR}/rust/src/delta_kernel/delta_kernel_filtered/Cargo.toml
+    --manifest-path=${CMAKE_BINARY_DIR}/rust/src/delta_kernel/delta_kernel_restricted/Cargo.toml
     --target-dir=${CMAKE_BINARY_DIR}/rust/src/delta_kernel/target
     --profile=${CARGO_PROFILE} ${RUST_PLATFORM_PARAM}
   # acceptance depends on delta_kernel_benchmarks (regular dep, not dev), whose
@@ -188,17 +188,23 @@ ExternalProject_Add(
 
 # Our crate, which includes the kernel's FFI library, has to be next to the
 # kernel's crates to depend on them
-set(FILTERED_KERNEL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/rust/delta_kernel_filtered)
+set(RESTRICTED_KERNEL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/rust/delta_kernel_restricted)
 ExternalProject_Add_Step(
-  ${KERNEL_NAME} copy_filtered_kernel
+  ${KERNEL_NAME} copy_restricted_kernel
   COMMAND
-    ${CMAKE_COMMAND} -E copy_directory ${FILTERED_KERNEL_DIR}
-    ${CMAKE_BINARY_DIR}/rust/src/delta_kernel/delta_kernel_filtered
+    ${CMAKE_COMMAND} -E copy_directory ${RESTRICTED_KERNEL_DIR}
+    ${CMAKE_BINARY_DIR}/rust/src/delta_kernel/delta_kernel_restricted
+  # Otherwise cargo picks the newest version of every dependency
+  COMMAND
+    ${CMAKE_COMMAND} -E copy
+    ${CMAKE_BINARY_DIR}/rust/src/delta_kernel/Cargo.lock
+    ${CMAKE_BINARY_DIR}/rust/src/delta_kernel/delta_kernel_restricted/Cargo.lock
   DEPENDEES configure
   DEPENDERS build
-  DEPENDS ${FILTERED_KERNEL_DIR}/Cargo.toml ${FILTERED_KERNEL_DIR}/src/lib.rs
-          ${FILTERED_KERNEL_DIR}/src/engine.rs
-          ${FILTERED_KERNEL_DIR}/src/store.rs)
+  DEPENDS ${RESTRICTED_KERNEL_DIR}/Cargo.toml ${RESTRICTED_KERNEL_DIR}/src/lib.rs
+          ${RESTRICTED_KERNEL_DIR}/src/address.rs
+          ${RESTRICTED_KERNEL_DIR}/src/engine.rs
+          ${RESTRICTED_KERNEL_DIR}/src/store.rs)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

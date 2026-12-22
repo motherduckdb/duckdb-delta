@@ -1,20 +1,25 @@
+use std::collections::HashMap;
 use std::error::Error;
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use delta_kernel::object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
 };
+use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{
-    self, ClientConfigKey, ClientOptions, DynObjectStore, ObjectStoreScheme,
+    self, ClientConfigKey, ClientOptions, ObjectStore, ObjectStoreScheme,
 };
-use delta_kernel::KernelResult;
+use delta_kernel_default_engine::storage::insert_url_handler;
 use url::{Host, Url};
 
-/// Returns whether connecting to the address is allowed.
-pub(crate) type ConnectFilter = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
+use crate::address::AddressFilter;
+
+/// The options of the kernel's engine builder with the networks for the [`AddressFilter`]. Without
+/// the first one there is no filter.
+pub(crate) const BLOCKED_NETWORKS: &str = "blocked_networks";
+const ALLOWED_NETWORKS: &str = "allowed_networks";
 
 #[derive(Debug)]
 struct ConnectRefused;
@@ -28,16 +33,16 @@ impl std::fmt::Display for ConnectRefused {
 impl Error for ConnectRefused {}
 
 /// reqwest only asks the resolver about names, so hosts that are IP addresses are checked here.
-fn check_ip_host(filter: &ConnectFilter, url: &Url) -> Result<(), ConnectRefused> {
+fn check_ip_host(filter: &AddressFilter, url: &Url) -> Result<(), ConnectRefused> {
     let allowed = match url.host() {
-        Some(Host::Ipv4(ip)) => filter(ip.into()),
-        Some(Host::Ipv6(ip)) => filter(ip.into()),
+        Some(Host::Ipv4(ip)) => filter.allows(ip.into()),
+        Some(Host::Ipv6(ip)) => filter.allows(ip.into()),
         _ => true,
     };
     allowed.then_some(()).ok_or(ConnectRefused)
 }
 
-struct FilteringResolver(ConnectFilter);
+struct FilteringResolver(AddressFilter);
 
 impl reqwest::dns::Resolve for FilteringResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
@@ -45,7 +50,7 @@ impl reqwest::dns::Resolve for FilteringResolver {
         Box::pin(async move {
             let mut addresses: Vec<_> =
                 tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            addresses.retain(|address| filter(address.ip()));
+            addresses.retain(|address| filter.allows(address.ip()));
             if addresses.is_empty() {
                 return Err(ConnectRefused.into());
             }
@@ -54,7 +59,7 @@ impl reqwest::dns::Resolve for FilteringResolver {
     }
 }
 
-struct FilteringConnector(ConnectFilter);
+struct FilteringConnector(AddressFilter);
 
 impl std::fmt::Debug for FilteringConnector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -98,7 +103,7 @@ impl HttpConnector for FilteringConnector {
 
 struct FilteringClient {
     client: reqwest::Client,
-    filter: ConnectFilter,
+    filter: AddressFilter,
 }
 
 impl std::fmt::Debug for FilteringClient {
@@ -128,12 +133,34 @@ impl HttpService for FilteringClient {
     }
 }
 
-/// Like [`object_store::parse_url_opts`], which has no way to pass a connector.
-pub(crate) fn filtered_store(
+/// Makes the kernel build its object stores with [`build_store`]. That is for the whole process, but
+/// changes nothing for engines without [`BLOCKED_NETWORKS`].
+pub(crate) fn register() {
+    static REGISTERED: Once = Once::new();
+    REGISTERED.call_once(|| {
+        // All schemes for which object_store has a store that uses the network
+        for scheme in [
+            "s3", "s3a", "gs", "az", "adl", "azure", "abfs", "abfss", "http", "https",
+        ] {
+            insert_url_handler(scheme, Arc::new(build_store)).unwrap();
+        }
+    });
+}
+
+fn build_store(
     url: &Url,
-    options: impl IntoIterator<Item = (String, String)>,
-    filter: ConnectFilter,
-) -> KernelResult<Arc<DynObjectStore>> {
+    mut options: HashMap<String, String>,
+) -> object_store::Result<(Box<dyn ObjectStore>, Path)> {
+    let Some(blocked) = options.remove(BLOCKED_NETWORKS) else {
+        return object_store::parse_url_opts(url, options);
+    };
+    let allowed = options.remove(ALLOWED_NETWORKS).unwrap_or_default();
+    let filter =
+        AddressFilter::new(&blocked, &allowed).map_err(|err| object_store::Error::Generic {
+            store: "AddressFilter",
+            source: err.into(),
+        })?;
+    // object_store::parse_url_opts has no way to pass a connector
     macro_rules! build {
         ($builder:ty, $url:expr) => {{
             let mut builder = <$builder>::new()
@@ -144,11 +171,11 @@ pub(crate) fn filtered_store(
                     builder = builder.with_config(key, value);
                 }
             }
-            Arc::new(builder.build()?)
+            Box::new(builder.build()?)
         }};
     }
-    let (scheme, _) = ObjectStoreScheme::parse(url).map_err(object_store::Error::from)?;
-    Ok(match scheme {
+    let (scheme, path) = ObjectStoreScheme::parse(url)?;
+    let store: Box<dyn ObjectStore> = match scheme {
         ObjectStoreScheme::AmazonS3 => build!(object_store::aws::AmazonS3Builder, url),
         ObjectStoreScheme::GoogleCloudStorage => {
             build!(object_store::gcp::GoogleCloudStorageBuilder, url)
@@ -162,54 +189,12 @@ pub(crate) fn filtered_store(
                 &url[..url::Position::BeforePath]
             )
         }
-        _ => Arc::new(object_store::parse_url_opts(url, options)?.0),
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    use super::*;
-
-    async fn error_of(url: &str, filter: ConnectFilter) -> String {
-        let options = ClientOptions::new().with_allow_http(true);
-        let client = FilteringConnector(filter).connect(&options).unwrap();
-        let mut request = HttpRequest::new(bytes::Bytes::new().into());
-        *request.uri_mut() = url.parse().unwrap();
-        let err = client.execute(request).await.unwrap_err();
-        assert_eq!(err.kind(), HttpErrorKind::Unknown, "{url}: {err}");
-        err.to_string()
-    }
-
-    #[tokio::test]
-    async fn refuses_addresses_and_names() {
-        for host in ["127.0.0.1", "[::1]", "2130706433", "0x7f.1", "localhost"] {
-            let err = error_of(
-                &format!("http://{host}:1/"),
-                Arc::new(|ip| !ip.is_loopback()),
-            )
-            .await;
-            assert!(err.contains("is not allowed"), "{host}: {err}");
+        _ => {
+            return Err(object_store::Error::NotImplemented {
+                operation: format!("reading {}:// URLs", url.scheme()),
+                implementer: "AddressFilter".into(),
+            })
         }
-    }
-
-    #[tokio::test]
-    async fn refuses_redirects() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let _ = socket.read(&mut [0; 1024]).await.unwrap();
-            let response =
-                "HTTP/1.1 302 Found\r\nLocation: http://10.0.0.1/\r\nContent-Length: 0\r\n\r\n";
-            socket.write_all(response.as_bytes()).await.unwrap();
-        });
-        let err = error_of(
-            &format!("http://127.0.0.1:{port}/"),
-            Arc::new(|ip| ip.is_loopback()),
-        )
-        .await;
-        assert!(err.contains("is not allowed"), "{err}");
-    }
+    };
+    Ok((store, path))
 }

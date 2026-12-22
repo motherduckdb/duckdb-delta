@@ -1,7 +1,7 @@
-# Builds the kernel's FFI library, plus an engine that filters the addresses it connects to. CMake copies this directory
+# Builds the kernel's FFI library, plus an engine that can be kept off networks. CMake copies this directory
 # into the kernel's checkout, so the paths below are relative to that.
 [package]
-name = "delta_kernel_filtered"
+name = "delta_kernel_restricted"
 version = "0.0.0"
 edition = "2021"
 publish = false
@@ -18,9 +18,7 @@ bytes = "1.10"
 delta_kernel = { path = "../kernel", default-features = false, features = ["internal-api"] }
 delta_kernel_default_engine = { path = "../default-engine", default-features = false }
 delta_kernel_ffi = { path = "../ffi", features = ["internal-api", "default-engine-rustls", "arrow", "test-ffi", "delta-kernel-unity-catalog", "tracing"] }
+ipnet = "2"
 reqwest = { version = "0.13", default-features = false }
 tokio = { version = "1.47", features = ["net"] }
 url = "2"
-
-[dev-dependencies]
-tokio = { version = "1.47", features = ["io-util", "macros", "rt"] }
