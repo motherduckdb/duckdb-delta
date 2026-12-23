@@ -13,10 +13,12 @@ PRAGMA explain_output = PHYSICAL_ONLY;
 # Reference: read_parquet on the same files
 #
 
+# A cast from VARIANT can throw since duckdb/duckdb#27901, so the scan's filter may keep it:
+# CAST(v.b AS VARCHAR) = 'x'
 query II
 EXPLAIN SELECT id FROM read_parquet('./data/inlined/variant/spark_shredded_object/delta_lake/*.parquet') WHERE v.b::VARCHAR = 'x';
 ----
-physical_plan	<REGEX>:.*READ_PARQUET.*Filters:.*v\.b = 'x'.*
+physical_plan	<REGEX>:.*READ_PARQUET.*Filters:.*v\.b( AS VARCHAR\))? = 'x'.*
 
 query II
 EXPLAIN SELECT v.a FROM read_parquet('./data/inlined/variant/spark_shredded_object/delta_lake/*.parquet');
@@ -35,7 +37,7 @@ SELECT list(id ORDER BY id) FROM delta_scan('./data/inlined/variant/spark_shredd
 query II
 EXPLAIN SELECT id FROM delta_scan('./data/inlined/variant/spark_shredded_object/delta_lake') WHERE v.b::VARCHAR = 'x';
 ----
-physical_plan	<REGEX>:.*Filters:.*v\.b = 'x'.*
+physical_plan	<REGEX>:.*Filters:.*v\.b( AS VARCHAR\))? = 'x'.*
 
 query II
 EXPLAIN SELECT v.a FROM delta_scan('./data/inlined/variant/spark_shredded_object/delta_lake');
