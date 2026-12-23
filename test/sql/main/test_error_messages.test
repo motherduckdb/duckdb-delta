@@ -33,12 +33,12 @@ CREATE SECRET s1 (
 statement error
 FROM delta_scan('s3://bucket/doesnt/exist/either');
 ----
-IO Error: DeltaKernel ObjectStoreError (8): Error interacting with object store: Generic S3 error: Error performing GET
+IO Error: DeltaKernel ObjectStoreError (8): Failed to read or write the table's files
 
 statement error
 FROM delta_scan('duck://bucket/doesnt/exist/either');
 ----
-IO Error: DeltaKernel ObjectStoreError (8): Error interacting with object store: Generic URL error: Unable to recognise URL
+IO Error: DeltaKernel ObjectStoreError (8): Failed to read or write the table's files
 
 statement ok
 ATTACH 's3://bucket/doesnt/exist/either' AS s1 (TYPE delta);
