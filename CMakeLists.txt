@@ -145,9 +145,9 @@ set(CARGO_PROFILE "$<IF:$<CONFIG:Debug>,dev,release>")
 # Add rust_example as a CMake target
 ExternalProject_Add(
   ${KERNEL_NAME}
-  # v0.30.1 plus builder_with_address_filter
+  # v0.30.1 plus builder_with_connect_filter
   GIT_REPOSITORY "https://github.com/motherduckdb/delta-kernel-rs"
-  GIT_TAG de14dc5dd6a1b355a50f267ff0c398e63cfb7fcc
+  GIT_TAG 91593bc1642006c5d4b012cf8acb8bc23c39dd2e
   # Prints the env variables passed to the cargo build to the terminal, useful
   # in debugging because passing them through CMake is an error-prone mess
   CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env ${RUST_UNSET_ENV_VARS}

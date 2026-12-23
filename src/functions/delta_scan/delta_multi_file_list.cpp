@@ -29,6 +29,15 @@
 #include <regex>
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 
 #include "duckdb/planner/constraints/bound_not_null_constraint.hpp"
 
@@ -37,9 +46,7 @@ namespace duckdb {
 namespace {
 //! What the host set through DeltaExtension for the database
 struct DeltaHostSettings : public ObjectCacheEntry {
-	//! Comma-separated. Without blocked networks any address is allowed.
-	string blocked_networks;
-	string allowed_networks;
+	DeltaExtension::SocketFilter socket_filter;
 	bool implicit_azure_credentials_disabled = false;
 
 	static shared_ptr<DeltaHostSettings> Get(ObjectCache &cache) {
@@ -56,13 +63,27 @@ struct DeltaHostSettings : public ObjectCacheEntry {
 		return optional_idx();
 	}
 };
+
+bool CallSocketFilter(void *filter, const uint8_t *address) {
+	sockaddr_in6 ipv6 {};
+	ipv6.sin6_family = AF_INET6;
+	memcpy(&ipv6.sin6_addr, address, sizeof(ipv6.sin6_addr));
+	try {
+		return (**static_cast<DeltaExtension::SocketFilter *>(filter))(reinterpret_cast<const sockaddr &>(ipv6))
+		    .empty();
+	} catch (...) {
+		// An exception must not cross into Rust, and an address that can't be checked is refused
+		return false;
+	}
+}
+
+void FreeSocketFilter(void *filter) {
+	delete static_cast<DeltaExtension::SocketFilter *>(filter);
+}
 } // namespace
 
-void DeltaExtension::RestrictAddresses(DatabaseInstance &db, const vector<string> &blocked,
-                                       const vector<string> &allowed) {
-	auto settings = DeltaHostSettings::Get(db.GetObjectCache());
-	settings->blocked_networks = StringUtil::Join(blocked, ",");
-	settings->allowed_networks = StringUtil::Join(allowed, ",");
+void DeltaExtension::SetSocketFilter(DatabaseInstance &db, SocketFilter filter) {
+	DeltaHostSettings::Get(db.GetObjectCache())->socket_filter = std::move(filter);
 }
 
 void DeltaExtension::DisableImplicitAzureCredentials(DatabaseInstance &db) {
@@ -451,14 +472,10 @@ static ffi::ExclusiveEngineBuilder *CreateBuilder(ClientContext &context, const 
 KernelExternEngine CreateDeltaEngine(ClientContext &context, const string &path) {
 	auto interface_builder = CreateBuilder(context, path);
 	auto settings = DeltaHostSettings::Get(ObjectCache::GetObjectCache(context));
-	if (!settings->blocked_networks.empty()) {
-		auto filter_res = KernelUtils::TryUnpackResult(
-		    ffi::builder_with_address_filter(interface_builder, KernelUtils::ToDeltaString(settings->blocked_networks),
-		                                     KernelUtils::ToDeltaString(settings->allowed_networks)),
-		    interface_builder);
-		if (filter_res.HasError()) {
-			filter_res.Throw();
-		}
+	if (settings->socket_filter) {
+		interface_builder = ffi::builder_with_connect_filter(interface_builder, CallSocketFilter,
+		                                                     new DeltaExtension::SocketFilter(settings->socket_filter),
+		                                                     FreeSocketFilter);
 	}
 	ffi::SharedExternEngine *engine;
 	auto res = KernelUtils::TryUnpackResult(ffi::builder_build(interface_builder), engine);
