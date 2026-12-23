@@ -359,7 +359,7 @@ ATTACH '{TEMP_DIR}/ctas_shared_dir' AS shared (TYPE delta);
 statement error
 CREATE TABLE shared.shared PARTITIONED BY (p) AS SELECT range % 2 AS p, range AS i FROM range(4);
 ----
-Not a directory
+Failed to read or write the table's files
 
 query I
 SELECT replace(file, '{TEMP_DIR}/ctas_shared_dir/', '') FROM glob('{TEMP_DIR}/ctas_shared_dir/**') ORDER BY ALL;

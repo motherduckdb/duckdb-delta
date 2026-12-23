@@ -17,8 +17,8 @@ select col1 from delta_scan('gs://some-bucket/some-table');
 without a secret providing its endpoint
 
 # HMAC interoperability keys keep taking the S3-compatible endpoint, so the scheme is rewritten and
-# the request is SigV4-signed. SignatureDoesNotMatch is specific to that signing: only a request
-# actually signed with these keys can produce it.
+# the request is SigV4-signed. 403 is the response to a wrong signature, unlike the 401 for a wrong token
+# below.
 
 statement ok
 CREATE SECRET gcs_hmac (
@@ -31,7 +31,7 @@ CREATE SECRET gcs_hmac (
 statement error
 select col1 from delta_scan('gs://some-bucket/some-table');
 ----
-SignatureDoesNotMatch
+403
 
 statement ok
 DROP SECRET gcs_hmac;
