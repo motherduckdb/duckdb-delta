@@ -147,7 +147,7 @@ ExternalProject_Add(
   ${KERNEL_NAME}
   # v0.30.1 plus builder_with_address_filter
   GIT_REPOSITORY "https://github.com/motherduckdb/delta-kernel-rs"
-  GIT_TAG df274978e02be8bedf0b629336e96a5e9ad5d1dd
+  GIT_TAG de14dc5dd6a1b355a50f267ff0c398e63cfb7fcc
   # Prints the env variables passed to the cargo build to the terminal, useful
   # in debugging because passing them through CMake is an error-prone mess
   CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env ${RUST_UNSET_ENV_VARS}
