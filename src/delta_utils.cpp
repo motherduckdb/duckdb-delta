@@ -1026,6 +1026,29 @@ string DuckDBEngineError::KernelErrorEnumToString(ffi::FFIKernelError err) {
 	return StringUtil::Format("EnumOutOfRange (enum val out of range: %d)", (int)err);
 }
 
+//! Errors about requests and about parsing their responses can quote the response. A user can point a table at a server
+//! that only this host can reach, so of those errors only the HTTP status is shown.
+static string HideResponse(ffi::FFIKernelError etype, const string &message) {
+	switch (etype) {
+	case ffi::FFIKernelError::ArrowError:
+	case ffi::FFIKernelError::DeletionVectorError:
+	case ffi::FFIKernelError::IOErrorError:
+	case ffi::FFIKernelError::MalformedJsonError:
+	case ffi::FFIKernelError::ObjectStoreError:
+	case ffi::FFIKernelError::ParquetError:
+	case ffi::FFIKernelError::ReqwestError:
+		break;
+	default:
+		return message;
+	}
+	const string status = "Server returned non-2xx status code: ";
+	const auto pos = message.find(status);
+	if (pos == string::npos) {
+		return "Failed to read or write the table's files";
+	}
+	return message.substr(pos, status.size() + 3);
+}
+
 string DuckDBEngineError::IntoString() {
 	// Make copies before calling delete this
 	auto etype_copy = etype;
@@ -1034,7 +1057,8 @@ string DuckDBEngineError::IntoString() {
 	// Consume error by calling delete this (remember this error is created by
 	// kernel using AllocateError)
 	delete this;
-	return StringUtil::Format("DeltaKernel %s (%u): %s", KernelErrorEnumToString(etype_copy), etype_copy, message_copy);
+	return StringUtil::Format("DeltaKernel %s (%u): %s", KernelErrorEnumToString(etype_copy), etype_copy,
+	                          HideResponse(etype_copy, message_copy));
 }
 
 DeltaLogPathArray::DeltaLogPathArray(Value log_path) {
